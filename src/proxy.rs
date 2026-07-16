@@ -1,0 +1,534 @@
+use std::{collections::HashSet, str::FromStr, sync::Arc};
+
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::State,
+    http::{
+        HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri,
+        header::{CONNECTION, HOST},
+    },
+    response::{IntoResponse, Response as AxumResponse},
+    routing::{any, get},
+};
+use reqwest::{Client, Url};
+use serde::Serialize;
+use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::config::Config;
+
+pub const ROUTE_HEADER: &str = "x-speculation-mode";
+
+const HOP_BY_HOP_HEADERS: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "proxy-connection",
+];
+
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<InnerState>,
+}
+
+struct InnerState {
+    client: Client,
+    baseline_url: Option<Url>,
+    speculative_url: Url,
+    default_mode: RouteMode,
+}
+
+impl AppState {
+    pub fn from_config(config: &Config) -> Result<Self, reqwest::Error> {
+        let client = Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .build()?;
+
+        Ok(Self::new(
+            client,
+            config.baseline_url.clone(),
+            config.speculative_url.clone(),
+            config.default_mode,
+        ))
+    }
+
+    pub fn new(
+        client: Client,
+        baseline_url: Option<Url>,
+        speculative_url: Url,
+        default_mode: RouteMode,
+    ) -> Self {
+        Self {
+            inner: Arc::new(InnerState {
+                client,
+                baseline_url,
+                speculative_url,
+                default_mode,
+            }),
+        }
+    }
+
+    fn upstream(&self, mode: RouteMode) -> Result<&Url, ProxyError> {
+        match mode {
+            RouteMode::Baseline => self
+                .inner
+                .baseline_url
+                .as_ref()
+                .ok_or(ProxyError::BaselineUnavailable),
+            RouteMode::Speculative => Ok(&self.inner.speculative_url),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteMode {
+    Baseline,
+    #[default]
+    Speculative,
+}
+
+impl RouteMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Speculative => "speculative",
+        }
+    }
+}
+
+impl FromStr for RouteMode {
+    type Err = RouteModeParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "baseline" => Ok(Self::Baseline),
+            "speculative" => Ok(Self::Speculative),
+            _ => Err(RouteModeParseError),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+#[error("expected baseline or speculative")]
+pub struct RouteModeParseError;
+
+pub fn app(state: AppState) -> Router {
+    Router::new()
+        .route("/health/live", get(liveness))
+        .route("/v1", any(proxy_request))
+        .route("/v1/{*path}", any(proxy_request))
+        .with_state(state)
+}
+
+async fn liveness() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok" })
+}
+
+async fn proxy_request(
+    State(state): State<AppState>,
+    request: Request<Body>,
+) -> Result<Response<Body>, ProxyError> {
+    let mode = requested_mode(request.headers(), state.inner.default_mode)?;
+    let upstream = state.upstream(mode)?;
+    let target_url = upstream_url(upstream, request.uri())?;
+    let (parts, body) = request.into_parts();
+
+    debug!(%mode, method = %parts.method, %target_url, "forwarding request");
+
+    let request_headers = end_to_end_headers(&parts.headers, &[ROUTE_HEADER]);
+    let upstream_response = state
+        .inner
+        .client
+        .request(parts.method, target_url)
+        .headers(request_headers)
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .send()
+        .await
+        .map_err(ProxyError::Upstream)?;
+
+    let status = upstream_response.status();
+    let mut headers = end_to_end_headers(upstream_response.headers(), &[]);
+    headers.insert(
+        HeaderName::from_static(ROUTE_HEADER),
+        HeaderValue::from_static(mode.as_str()),
+    );
+    let response_body = Body::from_stream(upstream_response.bytes_stream());
+
+    let mut response = Response::new(response_body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Ok(response)
+}
+
+fn requested_mode(headers: &HeaderMap, default: RouteMode) -> Result<RouteMode, ProxyError> {
+    let Some(value) = headers.get(ROUTE_HEADER) else {
+        return Ok(default);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| ProxyError::InvalidMode("header is not valid ASCII".to_owned()))?;
+    value
+        .parse()
+        .map_err(|error: RouteModeParseError| ProxyError::InvalidMode(error.to_string()))
+}
+
+fn upstream_url(base: &Url, uri: &Uri) -> Result<Url, ProxyError> {
+    let relative_path = uri.path().trim_start_matches('/');
+    let mut url = base
+        .join(relative_path)
+        .map_err(|error| ProxyError::InvalidTarget(error.to_string()))?;
+    url.set_query(uri.query());
+    Ok(url)
+}
+
+fn end_to_end_headers(headers: &HeaderMap, additionally_removed: &[&str]) -> HeaderMap {
+    let connection_headers = headers
+        .get(CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+                .collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            *name != HOST
+                && !HOP_BY_HOP_HEADERS.contains(&name.as_str())
+                && !connection_headers.contains(*name)
+                && !additionally_removed.contains(&name.as_str())
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+#[derive(Debug, Error)]
+enum ProxyError {
+    #[error("invalid {ROUTE_HEADER} header: {0}")]
+    InvalidMode(String),
+    #[error("the baseline upstream is not configured")]
+    BaselineUnavailable,
+    #[error("could not construct the upstream URL: {0}")]
+    InvalidTarget(String),
+    #[error("upstream request failed: {0}")]
+    Upstream(reqwest::Error),
+}
+
+impl IntoResponse for ProxyError {
+    fn into_response(self) -> AxumResponse {
+        let (status, code, message) = match &self {
+            Self::InvalidMode(_) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_route_mode",
+                self.to_string(),
+            ),
+            Self::BaselineUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "baseline_unavailable",
+                self.to_string(),
+            ),
+            Self::InvalidTarget(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "proxy_configuration_error",
+                "the proxy could not construct the upstream request".to_owned(),
+            ),
+            Self::Upstream(error) if error.is_timeout() => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "the upstream did not respond before the configured timeout".to_owned(),
+            ),
+            Self::Upstream(_) => (
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "the proxy could not reach the selected upstream".to_owned(),
+            ),
+        };
+
+        warn!(%status, error = %self, "proxy request failed");
+        (
+            status,
+            Json(ErrorEnvelope {
+                error: ErrorBody {
+                    code,
+                    message: &message,
+                    kind: "proxy_error",
+                },
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'static str,
+    message: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl std::fmt::Display for RouteMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{convert::Infallible, time::Duration};
+
+    use super::*;
+    use axum::{
+        body::{Bytes, to_bytes},
+        http::{Method, header::CONTENT_TYPE},
+    };
+    use futures_util::{StreamExt, stream};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::time::{sleep, timeout};
+    use tower::ServiceExt;
+
+    async fn spawn_upstream(label: &'static str) -> Url {
+        async fn handler(
+            State(label): State<&'static str>,
+            request: Request<Body>,
+        ) -> impl IntoResponse {
+            let method = request.method().clone();
+            let uri = request.uri().clone();
+            let headers = request.headers().clone();
+            let body = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice::<Value>(&body).unwrap()
+            };
+
+            Json(json!({
+                "label": label,
+                "method": method.as_str(),
+                "path": uri.path(),
+                "query": uri.query(),
+                "authorization": headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()),
+                "route_header_forwarded": headers.contains_key(ROUTE_HEADER),
+                "connection_header_forwarded": headers.contains_key("x-remove-me"),
+                "body": body,
+            }))
+        }
+
+        let app = Router::new().fallback(any(handler)).with_state(label);
+        spawn_app(app, "/api/").await
+    }
+
+    async fn spawn_app(app: Router, base_path: &str) -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Url::parse(&format!("http://{address}{base_path}")).unwrap()
+    }
+
+    async fn test_app(default_mode: RouteMode, with_baseline: bool) -> Router {
+        let speculative_url = spawn_upstream("speculative").await;
+        let baseline_url = if with_baseline {
+            Some(spawn_upstream("baseline").await)
+        } else {
+            None
+        };
+        let state = AppState::new(Client::new(), baseline_url, speculative_url, default_mode);
+        app(state)
+    }
+
+    #[tokio::test]
+    async fn defaults_to_speculative_and_forwards_request() {
+        let response = test_app(RouteMode::Speculative, true)
+            .await
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions?trace=true")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("authorization", "Bearer secret")
+                    .header(CONNECTION, "x-remove-me")
+                    .header("x-remove-me", "private")
+                    .body(Body::from(r#"{"model":"demo"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[ROUTE_HEADER], "speculative");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["label"], "speculative");
+        assert_eq!(value["method"], "POST");
+        assert_eq!(value["path"], "/api/v1/chat/completions");
+        assert_eq!(value["query"], "trace=true");
+        assert_eq!(value["authorization"], "Bearer secret");
+        assert_eq!(value["route_header_forwarded"], false);
+        assert_eq!(value["connection_header_forwarded"], false);
+        assert_eq!(value["body"]["model"], "demo");
+    }
+
+    #[tokio::test]
+    async fn explicit_header_selects_baseline() {
+        let response = test_app(RouteMode::Speculative, true)
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(ROUTE_HEADER, "baseline")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[ROUTE_HEADER], "baseline");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["label"], "baseline");
+    }
+
+    #[tokio::test]
+    async fn unavailable_baseline_returns_openai_shaped_error() {
+        let response = test_app(RouteMode::Speculative, false)
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(ROUTE_HEADER, "baseline")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "baseline_unavailable");
+        assert_eq!(value["error"]["type"], "proxy_error");
+    }
+
+    #[tokio::test]
+    async fn invalid_mode_returns_bad_request() {
+        let response = test_app(RouteMode::Speculative, true)
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(ROUTE_HEADER, "fastest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn liveness_does_not_depend_on_upstream() {
+        let response = test_app(RouteMode::Speculative, false)
+            .await
+            .oneshot(
+                Request::builder()
+                    .uri("/health/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn streams_response_before_upstream_finishes() {
+        async fn streaming_handler() -> Response<Body> {
+            let chunks = stream::unfold(0, |index| async move {
+                match index {
+                    0 => Some((
+                        Ok::<_, Infallible>(Bytes::from_static(b"data: first\n\n")),
+                        1,
+                    )),
+                    1 => {
+                        sleep(Duration::from_secs(1)).await;
+                        Some((
+                            Ok::<_, Infallible>(Bytes::from_static(b"data: second\n\n")),
+                            2,
+                        ))
+                    }
+                    _ => None,
+                }
+            });
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(chunks))
+                .unwrap()
+        }
+
+        let upstream = Router::new().route("/v1/chat/completions", any(streaming_handler));
+        let upstream_url = spawn_app(upstream, "/").await;
+        let proxy = app(AppState::new(
+            Client::new(),
+            None,
+            upstream_url,
+            RouteMode::Speculative,
+        ));
+
+        let response = timeout(
+            Duration::from_millis(500),
+            proxy.oneshot(
+                Request::builder()
+                    .uri("/v1/chat/completions")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("proxy buffered the full upstream response")
+        .unwrap();
+
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        let mut body = response.into_body().into_data_stream();
+        let first = timeout(Duration::from_millis(500), body.next())
+            .await
+            .expect("first SSE event was buffered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, "data: first\n\n");
+
+        let second = timeout(Duration::from_secs(2), body.next())
+            .await
+            .expect("second SSE event never arrived")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, "data: second\n\n");
+    }
+}
