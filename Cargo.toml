@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.86"
 description = "An observable OpenAI-compatible gateway for comparing baseline and speculative vLLM deployments"
 repository = "https://github.com/acvdoandrew/speculative-inference-proxy"
+license = "MIT"
 keywords = ["llm", "inference", "proxy", "speculative-decoding"]
 categories = ["web-programming::http-server"]
 publish = false
