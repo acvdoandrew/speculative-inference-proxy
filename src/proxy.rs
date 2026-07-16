@@ -1,8 +1,15 @@
-use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
     http::{
         HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri,
@@ -11,13 +18,17 @@ use axum::{
     response::{IntoResponse, Response as AxumResponse},
     routing::{any, get},
 };
-use futures_util::StreamExt;
+use futures_util::Stream;
 use reqwest::{Client, Url};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::{config::Config, metrics::Metrics, sse::TokenObserver};
+use crate::{
+    config::Config,
+    metrics::{Metrics, RequestMetrics, StreamTerminationReason},
+    sse::TokenObserver,
+};
 
 pub const ROUTE_HEADER: &str = "x-speculation-mode";
 
@@ -234,7 +245,7 @@ async fn proxy_request(
     request: Request<Body>,
 ) -> Result<Response<Body>, ProxyError> {
     let mode = requested_mode(request.headers(), state.inner.default_mode)?;
-    let mut request_metrics = state.inner.metrics.begin(mode);
+    let request_metrics = state.inner.metrics.begin(mode);
     let upstream = match state.upstream(mode) {
         Ok(upstream) => upstream,
         Err(error) => {
@@ -279,26 +290,18 @@ async fn proxy_request(
 
     let status = upstream_response.status();
     request_metrics.observe_upstream_headers(status);
-    let mut token_observer =
-        is_event_stream(upstream_response.headers()).then(TokenObserver::default);
+    let token_observer = is_event_stream(upstream_response.headers()).then(TokenObserver::default);
     let mut headers = end_to_end_headers(upstream_response.headers(), &[]);
     headers.insert(
         HeaderName::from_static(ROUTE_HEADER),
         HeaderValue::from_static(mode.as_str()),
     );
-    let response_stream = upstream_response.bytes_stream().map(move |chunk| {
-        if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
-            request_metrics.observe_first_byte();
-        }
-        if chunk.as_ref().is_ok_and(|bytes| {
-            token_observer
-                .as_mut()
-                .is_some_and(|observer| observer.observe(bytes))
-        }) {
-            request_metrics.observe_first_token();
-        }
-        chunk
-    });
+    let response_stream = InstrumentedResponseStream::new(
+        upstream_response.bytes_stream(),
+        request_metrics,
+        token_observer,
+        mode,
+    );
     let response_body = Body::from_stream(response_stream);
 
     let mut response = Response::new(response_body);
@@ -337,27 +340,97 @@ fn upstream_url(base: &Url, uri: &Uri) -> Result<Url, ProxyError> {
 }
 
 fn end_to_end_headers(headers: &HeaderMap, additionally_removed: &[&str]) -> HeaderMap {
-    let connection_headers = headers
-        .get(CONNECTION)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
+    let mut connection_headers = HashSet::new();
+    for value in headers.get_all(CONNECTION).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        connection_headers.extend(
             value
                 .split(',')
-                .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
+                .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok()),
+        );
+    }
 
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            *name != HOST
-                && !HOP_BY_HOP_HEADERS.contains(&name.as_str())
-                && !connection_headers.contains(*name)
-                && !additionally_removed.contains(&name.as_str())
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    let mut filtered = HeaderMap::with_capacity(headers.len());
+    for (name, value) in headers.iter().filter(|(name, _)| {
+        *name != HOST
+            && !HOP_BY_HOP_HEADERS.contains(&name.as_str())
+            && !connection_headers.contains(*name)
+            && !additionally_removed.contains(&name.as_str())
+    }) {
+        filtered.append(name.clone(), value.clone());
+    }
+    filtered
+}
+
+struct InstrumentedResponseStream<S> {
+    inner: Pin<Box<S>>,
+    request_metrics: RequestMetrics,
+    token_observer: Option<TokenObserver>,
+    mode: RouteMode,
+    terminated: bool,
+}
+
+impl<S> InstrumentedResponseStream<S> {
+    fn new(
+        inner: S,
+        request_metrics: RequestMetrics,
+        token_observer: Option<TokenObserver>,
+        mode: RouteMode,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            request_metrics,
+            token_observer,
+            mode,
+            terminated: false,
+        }
+    }
+
+    fn observe_termination(&mut self, reason: StreamTerminationReason) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        self.request_metrics.observe_stream_termination(reason);
+    }
+}
+
+impl<S> Stream for InstrumentedResponseStream<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>>,
+{
+    type Item = Result<Bytes, reqwest::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(context) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                if !bytes.is_empty() {
+                    this.request_metrics.observe_first_byte();
+                }
+                if this
+                    .token_observer
+                    .as_mut()
+                    .is_some_and(|observer| observer.observe(&bytes))
+                {
+                    this.request_metrics.observe_first_output_delta();
+                }
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.observe_termination(StreamTerminationReason::UpstreamError);
+                warn!(mode = %this.mode, "upstream response stream failed after headers");
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.observe_termination(StreamTerminationReason::Complete);
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -468,12 +541,15 @@ impl std::fmt::Display for RouteMode {
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, time::Duration};
+    use std::{convert::Infallible, io, time::Duration};
 
     use super::*;
     use axum::{
         body::{Bytes, to_bytes},
-        http::{Method, header::CONTENT_TYPE},
+        http::{
+            Method,
+            header::{CONTENT_TYPE, SET_COOKIE},
+        },
     };
     use futures_util::{StreamExt, stream};
     use serde_json::{Value, json};
@@ -571,6 +647,95 @@ mod tests {
         assert_eq!(value["route_header_forwarded"], false);
         assert_eq!(value["connection_header_forwarded"], false);
         assert_eq!(value["body"]["model"], "demo");
+    }
+
+    #[tokio::test]
+    async fn filters_every_connection_value_and_preserves_repeated_end_to_end_headers() {
+        async fn header_handler(request: Request<Body>) -> Response<Body> {
+            let headers = request.headers();
+            let body = json!({
+                "remove_one_forwarded": headers.contains_key("x-remove-one"),
+                "remove_two_forwarded": headers.contains_key("x-remove-two"),
+                "repeated_request_values": headers
+                    .get_all("x-repeat-request")
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .collect::<Vec<_>>(),
+            });
+            let mut response = Response::new(Body::from(serde_json::to_vec(&body).unwrap()));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+                .headers_mut()
+                .append(CONNECTION, HeaderValue::from_static("x-upstream-one"));
+            response
+                .headers_mut()
+                .append(CONNECTION, HeaderValue::from_static("x-upstream-two"));
+            response
+                .headers_mut()
+                .insert("x-upstream-one", HeaderValue::from_static("private"));
+            response
+                .headers_mut()
+                .insert("x-upstream-two", HeaderValue::from_static("private"));
+            response
+                .headers_mut()
+                .append(SET_COOKIE, HeaderValue::from_static("first=1"));
+            response
+                .headers_mut()
+                .append(SET_COOKIE, HeaderValue::from_static("second=2"));
+            response
+        }
+
+        let upstream = Router::new().fallback(any(header_handler));
+        let upstream_url = spawn_app(upstream, "/").await;
+        let proxy = app(AppState::new(
+            Client::new(),
+            None,
+            upstream_url,
+            RouteMode::Speculative,
+        ));
+        let mut request = Request::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .headers_mut()
+            .append(CONNECTION, HeaderValue::from_static("x-remove-one"));
+        request
+            .headers_mut()
+            .append(CONNECTION, HeaderValue::from_static("x-remove-two"));
+        request
+            .headers_mut()
+            .insert("x-remove-one", HeaderValue::from_static("private"));
+        request
+            .headers_mut()
+            .insert("x-remove-two", HeaderValue::from_static("private"));
+        request
+            .headers_mut()
+            .append("x-repeat-request", HeaderValue::from_static("first"));
+        request
+            .headers_mut()
+            .append("x-repeat-request", HeaderValue::from_static("second"));
+
+        let response = proxy.oneshot(request).await.unwrap();
+
+        assert!(!response.headers().contains_key(CONNECTION));
+        assert!(!response.headers().contains_key("x-upstream-one"));
+        assert!(!response.headers().contains_key("x-upstream-two"));
+        let cookies = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(cookies, ["first=1", "second=2"]);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["remove_one_forwarded"], false);
+        assert_eq!(value["remove_two_forwarded"], false);
+        assert_eq!(value["repeated_request_values"], json!(["first", "second"]));
     }
 
     #[tokio::test]
@@ -720,6 +885,12 @@ mod tests {
             second,
             "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
         );
+        assert!(
+            timeout(Duration::from_millis(500), body.next())
+                .await
+                .expect("completed SSE stream did not terminate")
+                .is_none()
+        );
         drop(body);
 
         let metrics = proxy
@@ -733,10 +904,93 @@ mod tests {
             .unwrap();
         let metrics = to_bytes(metrics.into_body(), usize::MAX).await.unwrap();
         let metrics = String::from_utf8(metrics.to_vec()).unwrap();
-        assert!(
-            metrics
-                .contains("spec_proxy_time_to_first_token_seconds_count{mode=\"speculative\"} 1")
+        assert!(metrics.contains(
+            "spec_proxy_time_to_first_output_delta_seconds_count{mode=\"speculative\"} 1"
+        ));
+        assert!(metrics.contains(
+            "spec_proxy_stream_terminations_total{mode=\"speculative\",reason=\"complete\"} 1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn records_upstream_stream_errors_after_headers() {
+        async fn failing_stream_handler() -> Response<Body> {
+            let chunks = stream::unfold(0, |index| async move {
+                match index {
+                    0 => Some((
+                        Ok::<_, io::Error>(Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                        )),
+                        1,
+                    )),
+                    1 => {
+                        sleep(Duration::from_millis(20)).await;
+                        Some((Err(io::Error::other("fixture stream failure")), 2))
+                    }
+                    _ => None,
+                }
+            });
+            Response::builder()
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(chunks))
+                .unwrap()
+        }
+
+        let upstream = Router::new().route("/v1/chat/completions", any(failing_stream_handler));
+        let upstream_url = spawn_app(upstream, "/").await;
+        let proxy = app(AppState::new(
+            Client::new(),
+            None,
+            upstream_url,
+            RouteMode::Speculative,
+        ));
+
+        let response = proxy
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/chat/completions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let first = timeout(Duration::from_millis(500), body.next())
+            .await
+            .expect("first SSE event never arrived")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
         );
+        let error = timeout(Duration::from_millis(500), body.next())
+            .await
+            .expect("stream error never arrived")
+            .expect("stream ended cleanly instead of returning an error");
+        assert!(error.is_err());
+        drop(body);
+
+        let metrics = proxy
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let metrics = to_bytes(metrics.into_body(), usize::MAX).await.unwrap();
+        let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+        assert!(metrics.contains(
+            "spec_proxy_stream_terminations_total{mode=\"speculative\",reason=\"upstream_error\"} 1"
+        ));
+        assert!(!metrics.contains(
+            "spec_proxy_stream_terminations_total{mode=\"speculative\",reason=\"complete\"}"
+        ));
+        assert!(metrics.contains("spec_proxy_in_flight_requests{mode=\"speculative\"} 0"));
     }
 
     #[tokio::test]

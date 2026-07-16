@@ -28,9 +28,10 @@ struct MetricsInner {
     responses: Family<ResponseLabels, Counter>,
     in_flight: Family<ModeLabels, Gauge>,
     upstream_errors: Family<ErrorLabels, Counter>,
+    stream_terminations: Family<StreamTerminationLabels, Counter>,
     time_to_headers: HistogramFamily,
     time_to_first_byte: HistogramFamily,
-    time_to_first_token: HistogramFamily,
+    time_to_first_output_delta: HistogramFamily,
     request_duration: HistogramFamily,
 }
 
@@ -40,9 +41,10 @@ impl Metrics {
         let responses = Family::default();
         let in_flight = Family::default();
         let upstream_errors = Family::default();
+        let stream_terminations = Family::default();
         let time_to_headers = histogram_family();
         let time_to_first_byte = histogram_family();
-        let time_to_first_token = histogram_family();
+        let time_to_first_output_delta = histogram_family();
         let request_duration = histogram_family();
         let mut registry = Registry::default();
 
@@ -67,6 +69,11 @@ impl Metrics {
             upstream_errors.clone(),
         );
         registry.register(
+            "spec_proxy_stream_terminations",
+            "Observed upstream response stream terminal outcomes after headers",
+            stream_terminations.clone(),
+        );
+        registry.register(
             "spec_proxy_time_to_headers_seconds",
             "Seconds from proxy receipt to upstream response headers",
             time_to_headers.clone(),
@@ -77,9 +84,9 @@ impl Metrics {
             time_to_first_byte.clone(),
         );
         registry.register(
-            "spec_proxy_time_to_first_token_seconds",
-            "Seconds from proxy receipt to the first generated output in an OpenAI SSE event",
-            time_to_first_token.clone(),
+            "spec_proxy_time_to_first_output_delta_seconds",
+            "Seconds from proxy receipt to the first generated-output OpenAI SSE delta",
+            time_to_first_output_delta.clone(),
         );
         registry.register(
             "spec_proxy_request_duration_seconds",
@@ -94,9 +101,10 @@ impl Metrics {
                 responses,
                 in_flight,
                 upstream_errors,
+                stream_terminations,
                 time_to_headers,
                 time_to_first_byte,
-                time_to_first_token,
+                time_to_first_output_delta,
                 request_duration,
             }),
         }
@@ -112,7 +120,7 @@ impl Metrics {
             labels,
             started_at: Instant::now(),
             first_byte_observed: false,
-            first_token_observed: false,
+            first_output_delta_observed: false,
         }
     }
 
@@ -135,7 +143,7 @@ pub(crate) struct RequestMetrics {
     labels: ModeLabels,
     started_at: Instant,
     first_byte_observed: bool,
-    first_token_observed: bool,
+    first_output_delta_observed: bool,
 }
 
 impl RequestMetrics {
@@ -169,17 +177,28 @@ impl RequestMetrics {
             .observe(self.started_at.elapsed().as_secs_f64());
     }
 
-    pub(crate) fn observe_first_token(&mut self) {
-        if self.first_token_observed {
+    pub(crate) fn observe_first_output_delta(&mut self) {
+        if self.first_output_delta_observed {
             return;
         }
 
-        self.first_token_observed = true;
+        self.first_output_delta_observed = true;
         self.metrics
             .inner
-            .time_to_first_token
+            .time_to_first_output_delta
             .get_or_create(&self.labels)
             .observe(self.started_at.elapsed().as_secs_f64());
+    }
+
+    pub(crate) fn observe_stream_termination(&self, reason: StreamTerminationReason) {
+        self.metrics
+            .inner
+            .stream_terminations
+            .get_or_create(&StreamTerminationLabels::new(
+                self.labels.mode.clone(),
+                reason,
+            ))
+            .inc();
     }
 
     pub(crate) fn observe_upstream_error(&self, error: &ReqwestError) {
@@ -195,6 +214,21 @@ impl RequestMetrics {
             .upstream_errors
             .get_or_create(&ErrorLabels::new(self.labels.mode.clone(), kind))
             .inc();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamTerminationReason {
+    Complete,
+    UpstreamError,
+}
+
+impl StreamTerminationReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::UpstreamError => "upstream_error",
+        }
     }
 }
 
@@ -247,6 +281,21 @@ struct ErrorLabels {
     kind: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct StreamTerminationLabels {
+    mode: String,
+    reason: String,
+}
+
+impl StreamTerminationLabels {
+    fn new(mode: String, reason: StreamTerminationReason) -> Self {
+        Self {
+            mode,
+            reason: reason.as_str().to_owned(),
+        }
+    }
+}
+
 impl ErrorLabels {
     fn new(mode: String, kind: &str) -> Self {
         Self {
@@ -275,7 +324,8 @@ mod tests {
             let mut request = metrics.begin(RouteMode::Speculative);
             request.observe_upstream_headers(StatusCode::OK);
             request.observe_first_byte();
-            request.observe_first_token();
+            request.observe_first_output_delta();
+            request.observe_stream_termination(StreamTerminationReason::Complete);
         }
 
         let output = metrics.render();
@@ -284,8 +334,11 @@ mod tests {
             output.contains("spec_proxy_responses_total{mode=\"speculative\",status=\"200\"} 1")
         );
         assert!(output.contains("spec_proxy_in_flight_requests{mode=\"speculative\"} 0"));
+        assert!(output.contains(
+            "spec_proxy_stream_terminations_total{mode=\"speculative\",reason=\"complete\"} 1"
+        ));
         assert!(output.contains("spec_proxy_time_to_first_byte_seconds_count"));
-        assert!(output.contains("spec_proxy_time_to_first_token_seconds_count"));
+        assert!(output.contains("spec_proxy_time_to_first_output_delta_seconds_count"));
         assert!(output.contains("spec_proxy_request_duration_seconds_count"));
     }
 }
