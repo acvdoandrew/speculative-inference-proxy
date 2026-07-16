@@ -26,6 +26,8 @@ jobs:
         run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - name: Run tests
         run: cargo +stable test --locked --all-targets --all-features
+      - name: Run experiment tests
+        run: python3 -m unittest discover -s experiments -p 'test_*.py' -v
       - name: Build release binaries
         run: cargo +stable build --locked --release --bins --features demo
 
