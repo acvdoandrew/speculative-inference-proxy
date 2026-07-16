@@ -60,6 +60,8 @@ class Pair:
     total_difference_ms: float
     total_ratio: float
     mean_completion_tokens: float | None
+    completion_tokens_match: bool | None
+    output_chars_match: bool | None
 
 
 def _nonnegative_number(
@@ -298,6 +300,18 @@ def build_pairs(records: Iterable[Record]) -> tuple[list[Pair], int]:
                 total_difference_ms=speculative.total_ms - baseline.total_ms,
                 total_ratio=baseline.total_ms / speculative.total_ms,
                 mean_completion_tokens=(statistics.fmean(token_counts) if token_counts else None),
+                completion_tokens_match=(
+                    baseline.completion_tokens == speculative.completion_tokens
+                    if baseline.completion_tokens is not None
+                    and speculative.completion_tokens is not None
+                    else None
+                ),
+                output_chars_match=(
+                    baseline.output_chars == speculative.output_chars
+                    if baseline.output_chars is not None
+                    and speculative.output_chars is not None
+                    else None
+                ),
             )
         )
     return pairs, excluded
@@ -350,6 +364,14 @@ def pair_summary(
     first_output_ratios = [pair.first_output_ratio for pair in pairs]
     total_differences = [pair.total_difference_ms for pair in pairs]
     total_ratios = [pair.total_ratio for pair in pairs]
+    completion_comparisons = [
+        pair.completion_tokens_match
+        for pair in pairs
+        if pair.completion_tokens_match is not None
+    ]
+    output_char_comparisons = [
+        pair.output_chars_match for pair in pairs if pair.output_chars_match is not None
+    ]
     return {
         "pairs": len(pairs),
         "first_output_wins": sum(value < 0 for value in first_output_differences),
@@ -378,6 +400,10 @@ def pair_summary(
             iterations=bootstrap_iterations,
             seed=seed ^ 0xA11C_E123,
         ),
+        "completion_token_count_comparisons": len(completion_comparisons),
+        "completion_token_count_matches": sum(completion_comparisons),
+        "output_char_count_comparisons": len(output_char_comparisons),
+        "output_char_count_matches": sum(output_char_comparisons),
     }
 
 
@@ -726,12 +752,12 @@ def _metric(summary: dict[str, object], field: str, percentile_name: str) -> flo
     return None
 
 
-def _fmt_ms(value: float | None) -> str:
-    return "—" if value is None else f"{value:.1f} ms"
+def _fmt_ms(value: float | None, digits: int = 1) -> str:
+    return "—" if value is None else f"{value:.{digits}f} ms"
 
 
-def _fmt_float(value: float | None, suffix: str = "") -> str:
-    return "—" if value is None else f"{value:.2f}{suffix}"
+def _fmt_float(value: float | None, suffix: str = "", digits: int = 2) -> str:
+    return "—" if value is None else f"{value:.{digits}f}{suffix}"
 
 
 def _markdown_value(value: object) -> str:
@@ -772,8 +798,8 @@ def _conclusion(analysis: dict[str, object]) -> tuple[str, str]:
     total_median = float(total_difference["p50"])
     first_output_median = float(first_output_difference["p50"])
     first_output_context = (
-        f"The paired first-output median was {first_output_median:+.1f} ms "
-        f"with a bootstrap 95% interval of [{first_lower:+.1f}, {first_upper:+.1f}] ms."
+        f"The paired first-output median was {first_output_median:+.3f} ms "
+        f"with a bootstrap 95% interval of [{first_lower:+.3f}, {first_upper:+.3f}] ms."
     )
     if -1 in category_directions and 1 in category_directions:
         return (
@@ -845,6 +871,8 @@ def render_report(
         manifest_keys = (
             "target_model",
             "target_model_revision",
+            "tokenizer_revision",
+            "chat_template",
             "draft_model",
             "draft_model_revision",
             "vllm_version",
@@ -947,9 +975,11 @@ def render_report(
             "",
             f"Complete pairs: **{paired['pairs']}**. First-output wins/losses: **{paired['first_output_wins']}/{paired['first_output_losses']}**; total-latency wins/losses: **{paired['total_wins']}/{paired['total_losses']}** (ties are not counted as either).",
             "",
-            f"First output — paired median difference: **{_fmt_ms(float(first_difference['p50']) if isinstance(first_difference, dict) else None)}**; median ratio: **{_fmt_float(float(first_ratio['p50']) if isinstance(first_ratio, dict) else None, 'x')}**. Bootstrap 95% intervals: **{f'[{first_difference_ci[0]:+.1f}, {first_difference_ci[1]:+.1f}] ms' if isinstance(first_difference_ci, tuple) else 'unavailable'}** and **{f'[{first_ratio_ci[0]:.2f}, {first_ratio_ci[1]:.2f}]x' if isinstance(first_ratio_ci, tuple) else 'unavailable'}**.",
+            f"First output — paired median difference: **{_fmt_ms(float(first_difference['p50']) if isinstance(first_difference, dict) else None, 3)}**; median ratio: **{_fmt_float(float(first_ratio['p50']) if isinstance(first_ratio, dict) else None, 'x', 4)}**. Bootstrap 95% intervals: **{f'[{first_difference_ci[0]:+.3f}, {first_difference_ci[1]:+.3f}] ms' if isinstance(first_difference_ci, tuple) else 'unavailable'}** and **{f'[{first_ratio_ci[0]:.4f}, {first_ratio_ci[1]:.4f}]x' if isinstance(first_ratio_ci, tuple) else 'unavailable'}**.",
             "",
             f"Total latency — paired median difference: **{_fmt_ms(float(total_difference['p50']) if isinstance(total_difference, dict) else None)}**; median ratio: **{_fmt_float(float(total_ratio['p50']) if isinstance(total_ratio, dict) else None, 'x')}**. Bootstrap 95% intervals: **{f'[{total_difference_ci[0]:+.1f}, {total_difference_ci[1]:+.1f}] ms' if isinstance(total_difference_ci, tuple) else 'unavailable'}** and **{f'[{total_ratio_ci[0]:.2f}, {total_ratio_ci[1]:.2f}]x' if isinstance(total_ratio_ci, tuple) else 'unavailable'}** ({analysis['bootstrap_iterations']} resamples, analysis seed {analysis['bootstrap_seed']}).",
+            "",
+            f"Reported completion-token counts matched in **{paired['completion_token_count_matches']}/{paired['completion_token_count_comparisons']}** comparable pairs. Generated-output character counts matched in **{paired['output_char_count_matches']}/{paired['output_char_count_comparisons']}** comparable pairs. These length proxies are not an output-equivalence or distribution-equivalence test.",
             "",
             "| Category | Pairs | Baseline first-output p50 | Speculative first-output p50 | Paired first-output median difference | Paired total median difference | Paired total median ratio |",
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -968,7 +998,7 @@ def render_report(
             f"| {category['category']} | {category['pairs']} | "
             f"{_fmt_ms(float(baseline['p50']) if isinstance(baseline, dict) else None)} | "
             f"{_fmt_ms(float(speculative['p50']) if isinstance(speculative, dict) else None)} | "
-            f"{_fmt_ms(float(category_first_difference['p50']) if isinstance(category_first_difference, dict) else None)} | "
+            f"{_fmt_ms(float(category_first_difference['p50']) if isinstance(category_first_difference, dict) else None, 3)} | "
             f"{_fmt_ms(float(category_total_difference['p50']) if isinstance(category_total_difference, dict) else None)} | "
             f"{_fmt_float(float(category_total_ratio['p50']) if isinstance(category_total_ratio, dict) else None, 'x')} |"
         )
@@ -1023,7 +1053,7 @@ def render_report(
         )
         entry = (
             f"`{category['category']}`: paired total-latency median {total_value:+.1f} ms; "
-            f"first-output median {_fmt_ms(first_value)}"
+            f"first-output median {f'{first_value:+.3f} ms' if first_value is not None else '—'}"
         )
         if total_value < 0:
             helped.append(entry)
@@ -1069,8 +1099,49 @@ def render_report(
 
     lines.extend(["", "## 12. Engine telemetry", ""])
     telemetry = manifest.get("engine_telemetry")
-    if telemetry:
-        lines.append(_markdown_value(telemetry))
+    if isinstance(telemetry, dict):
+        source = telemetry.get("source")
+        if isinstance(source, str):
+            lines.extend(
+                [
+                    f"The verbatim counter extract is in [{source}]({source}).",
+                    "",
+                ]
+            )
+        coverage = telemetry.get("coverage")
+        if isinstance(coverage, str):
+            lines.extend([f"Coverage: {coverage}.", ""])
+        baseline_telemetry = telemetry.get("baseline")
+        speculative_telemetry = telemetry.get("speculative")
+        lines.extend(
+            [
+                "| Arm | Requests | Prompt tokens | Generation tokens | Engine e2e sum | Engine e2e mean |",
+                "| --- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for arm, values in (
+            ("baseline", baseline_telemetry),
+            ("speculative", speculative_telemetry),
+        ):
+            if not isinstance(values, dict):
+                continue
+            lines.append(
+                f"| {arm} | {values.get('requests', '—')} | "
+                f"{values.get('prompt_tokens', '—')} | "
+                f"{values.get('generation_tokens', '—')} | "
+                f"{_fmt_float(float(values['e2e_latency_seconds_sum']), ' s', 3) if isinstance(values.get('e2e_latency_seconds_sum'), (int, float)) else '—'} | "
+                f"{_fmt_float(float(values['e2e_latency_seconds_mean']), ' s', 3) if isinstance(values.get('e2e_latency_seconds_mean'), (int, float)) else '—'} |"
+            )
+        if isinstance(speculative_telemetry, dict):
+            accepted_ratio = speculative_telemetry.get("accepted_draft_token_ratio")
+            lines.extend(
+                [
+                    "",
+                    f"The speculative engine created **{speculative_telemetry.get('draft_tokens', '—')}** draft tokens across **{speculative_telemetry.get('drafts', '—')}** drafts and accepted **{speculative_telemetry.get('accepted_tokens', '—')}** draft tokens. The derived accepted-draft-token ratio was **{float(accepted_ratio) * 100:.2f}%**. Accepted tokens by draft position: `{speculative_telemetry.get('accepted_tokens_per_position', '—')}`.",
+                ]
+                if isinstance(accepted_ratio, (int, float))
+                else []
+            )
     else:
         lines.append(
             "No speculative acceptance-rate or accepted-draft-token telemetry was captured. The HTTP proxy cannot infer those engine-internal values from text streams."

@@ -75,6 +75,8 @@ class AnalyzeTests(unittest.TestCase):
         )
         self.assertEqual(first["paired"]["total_wins"], 2)
         self.assertEqual(first["paired"]["total_losses"], 2)
+        self.assertEqual(first["paired"]["completion_token_count_matches"], 4)
+        self.assertEqual(first["paired"]["output_char_count_matches"], 4)
         speculative = first["modes"][1]
         self.assertEqual(speculative["failures"], 1)
         self.assertEqual(speculative["failure_counts"], {"stream_error": 1})
