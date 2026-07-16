@@ -3,17 +3,16 @@ use serde_json::Value;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
-pub struct TokenObserver {
+pub struct SseObserver {
     pending: Vec<u8>,
-    observed: bool,
+    observed_output: bool,
+    output_chars: usize,
+    completion_tokens: Option<u64>,
 }
 
-impl TokenObserver {
+impl SseObserver {
     pub fn observe(&mut self, chunk: &[u8]) -> bool {
-        if self.observed {
-            return false;
-        }
-
+        let mut first_output_delta = false;
         self.pending.extend_from_slice(chunk);
         while let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
             let mut line: Vec<_> = self.pending.drain(..=newline).collect();
@@ -30,30 +29,48 @@ impl TokenObserver {
                 continue;
             }
 
-            if serde_json::from_slice(data).is_ok_and(|event| contains_generated_output(&event)) {
-                self.observed = true;
-                self.pending.clear();
-                return true;
+            let Ok(event) = serde_json::from_slice::<Value>(data) else {
+                continue;
+            };
+            if let Some(completion_tokens) = completion_tokens(&event) {
+                self.completion_tokens = Some(completion_tokens);
+            }
+            let output_chars = generated_output_chars(&event);
+            self.output_chars = self.output_chars.saturating_add(output_chars);
+            if output_chars > 0 && !self.observed_output {
+                self.observed_output = true;
+                first_output_delta = true;
             }
         }
 
         if self.pending.len() > MAX_PENDING_LINE_BYTES {
             self.pending.clear();
         }
-        false
+        first_output_delta
+    }
+
+    pub const fn output_chars(&self) -> usize {
+        self.output_chars
+    }
+
+    pub const fn completion_tokens(&self) -> Option<u64> {
+        self.completion_tokens
     }
 }
 
-fn contains_generated_output(event: &Value) -> bool {
-    let choice_output = event
+pub type TokenObserver = SseObserver;
+
+fn generated_output_chars(event: &Value) -> usize {
+    let choice_output_chars = event
         .get("choices")
         .and_then(Value::as_array)
-        .is_some_and(|choices| choices.iter().any(choice_contains_output));
-    if choice_output {
-        return true;
+        .map(|choices| choices.iter().map(choice_output_chars).sum())
+        .unwrap_or_default();
+    if choice_output_chars > 0 {
+        return choice_output_chars;
     }
 
-    matches!(
+    if matches!(
         event.get("type").and_then(Value::as_str),
         Some(
             "response.output_text.delta"
@@ -61,56 +78,79 @@ fn contains_generated_output(event: &Value) -> bool {
                 | "response.refusal.delta"
                 | "response.function_call_arguments.delta"
         )
-    ) && event.get("delta").is_some_and(non_empty_text)
+    ) {
+        return event.get("delta").map(text_chars).unwrap_or_default();
+    }
+    0
 }
 
-fn choice_contains_output(choice: &Value) -> bool {
-    if choice.get("text").is_some_and(non_empty_text) {
-        return true;
-    }
+fn choice_output_chars(choice: &Value) -> usize {
+    let direct_text_chars = choice.get("text").map(text_chars).unwrap_or_default();
 
     let Some(delta) = choice.get("delta") else {
-        return false;
+        return direct_text_chars;
     };
-    if ["content", "reasoning_content", "refusal"]
+    let delta_text_chars: usize = ["content", "reasoning_content", "refusal"]
         .iter()
-        .any(|field| delta.get(*field).is_some_and(non_empty_text))
-    {
-        return true;
-    }
+        .map(|field| delta.get(*field).map(text_chars).unwrap_or_default())
+        .sum();
 
-    if delta
+    let function_chars = delta
         .get("function_call")
-        .is_some_and(function_contains_output)
-    {
-        return true;
-    }
+        .map(function_output_chars)
+        .unwrap_or_default();
 
-    delta
+    let tool_call_chars: usize = delta
         .get("tool_calls")
         .and_then(Value::as_array)
-        .is_some_and(|calls| {
+        .map(|calls| {
             calls
                 .iter()
-                .any(|call| call.get("function").is_some_and(function_contains_output))
+                .filter_map(|call| call.get("function"))
+                .map(function_output_chars)
+                .sum()
         })
+        .unwrap_or_default();
+
+    direct_text_chars + delta_text_chars + function_chars + tool_call_chars
 }
 
-fn function_contains_output(function: &Value) -> bool {
+fn function_output_chars(function: &Value) -> usize {
     ["name", "arguments"]
         .iter()
-        .any(|field| function.get(*field).is_some_and(non_empty_text))
+        .map(|field| function.get(*field).map(text_chars).unwrap_or_default())
+        .sum()
 }
 
-fn non_empty_text(value: &Value) -> bool {
+fn text_chars(value: &Value) -> usize {
     match value {
-        Value::String(text) => !text.is_empty(),
-        Value::Array(parts) => parts.iter().any(|part| {
-            part.get("text").is_some_and(non_empty_text)
-                || part.get("content").is_some_and(non_empty_text)
-        }),
-        _ => false,
+        Value::String(text) => text.chars().count(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|part| match part {
+                Value::String(_) | Value::Array(_) => text_chars(part),
+                _ => {
+                    part.get("text").map(text_chars).unwrap_or_default()
+                        + part.get("content").map(text_chars).unwrap_or_default()
+                }
+            })
+            .sum(),
+        _ => 0,
     }
+}
+
+fn completion_tokens(event: &Value) -> Option<u64> {
+    event
+        .get("usage")
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            event
+                .get("response")
+                .and_then(|response| response.get("usage"))
+                .and_then(|usage| usage.get("output_tokens"))
+                .and_then(Value::as_u64)
+        })
 }
 
 fn trim_ascii_whitespace(mut input: &[u8]) -> &[u8] {
@@ -129,7 +169,7 @@ mod tests {
 
     #[test]
     fn ignores_role_chunk_and_finds_split_chat_token() {
-        let mut observer = TokenObserver::default();
+        let mut observer = SseObserver::default();
         assert!(!observer.observe(
             b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"
         ));
@@ -138,6 +178,11 @@ mod tests {
         assert!(
             !observer.observe(b"data: {\"choices\":[{\"delta\":{\"content\":\"again\"}}]}\n\n")
         );
+        assert!(
+            !observer.observe(b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\n")
+        );
+        assert_eq!(observer.output_chars(), 10);
+        assert_eq!(observer.completion_tokens(), Some(2));
     }
 
     #[test]
@@ -150,14 +195,15 @@ mod tests {
         ];
 
         for event in cases {
-            let mut observer = TokenObserver::default();
+            let mut observer = SseObserver::default();
             assert!(observer.observe(event));
+            assert!(observer.output_chars() > 0);
         }
     }
 
     #[test]
     fn ignores_comments_malformed_events_and_done_marker() {
-        let mut observer = TokenObserver::default();
+        let mut observer = SseObserver::default();
         assert!(!observer.observe(b": keepalive\n\n"));
         assert!(!observer.observe(b"data: not-json\n\n"));
         assert!(!observer.observe(b"data: [DONE]\n\n"));
@@ -165,8 +211,18 @@ mod tests {
 
     #[test]
     fn bounds_unterminated_input() {
-        let mut observer = TokenObserver::default();
+        let mut observer = SseObserver::default();
         assert!(!observer.observe(&vec![b'x'; MAX_PENDING_LINE_BYTES + 1]));
         assert!(observer.pending.is_empty());
+    }
+
+    #[test]
+    fn captures_final_usage_without_treating_it_as_output() {
+        let mut observer = SseObserver::default();
+        assert!(
+            !observer.observe(b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":17}}\n\n")
+        );
+        assert_eq!(observer.completion_tokens(), Some(17));
+        assert_eq!(observer.output_chars(), 0);
     }
 }
