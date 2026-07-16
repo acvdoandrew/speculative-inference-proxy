@@ -32,6 +32,7 @@ python3 experiments/run_corpus.py \
   --warmup 10 \
   --max-tokens 128 \
   --seed 42 \
+  --run-id speculation-autopsy-01 \
   --output results/speculation-autopsy-01/raw-samples.jsonl
 ```
 

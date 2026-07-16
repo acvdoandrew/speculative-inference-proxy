@@ -16,7 +16,7 @@ The Rust service is the experiment and deployment gateway:
 1. Run one target-model vLLM instance without speculation as the baseline.
 2. Run an otherwise equivalent vLLM instance with `--speculative-config`.
 3. Route identical requests explicitly between them.
-4. Preserve the response stream byte-for-byte while observing transport and first-token latency.
+4. Preserve the response stream byte-for-byte while observing transport latency and time to the first non-empty generated-output SSE delta.
 5. Export low-cardinality metrics and provide a benchmark client that interleaves both modes.
 
 The inference engine owns token proposal, verification, acceptance, and repair.

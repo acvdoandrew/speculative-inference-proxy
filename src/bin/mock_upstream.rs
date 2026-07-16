@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     info!(
         label = %config.label,
         address = %config.bind_addr,
-        first_token_delay_ms = config.first_token_delay.as_millis(),
+        first_output_delay_ms = config.first_output_delay.as_millis(),
         inter_token_delay_ms = config.inter_token_delay.as_millis(),
         "mock OpenAI upstream listening"
     );
@@ -59,7 +59,7 @@ async fn chat_completions(State(config): State<Arc<MockConfig>>) -> Response<Bod
                 ),
                 index if index <= token_count => {
                     let delay = if index == 1 {
-                        config.first_token_delay
+                        config.first_output_delay
                     } else {
                         config.inter_token_delay
                     };
@@ -112,7 +112,7 @@ fn chat_event(label: &str, delta: serde_json::Value, finish_reason: Option<&str>
 struct MockConfig {
     bind_addr: SocketAddr,
     label: String,
-    first_token_delay: Duration,
+    first_output_delay: Duration,
     inter_token_delay: Duration,
     tokens: Vec<&'static str>,
 }
@@ -124,7 +124,7 @@ impl MockConfig {
                 .unwrap_or_else(|_| "127.0.0.1:8000".to_owned())
                 .parse()?,
             label: env::var("MOCK_LABEL").unwrap_or_else(|_| "mock".to_owned()),
-            first_token_delay: Duration::from_millis(env_u64("MOCK_FIRST_TOKEN_DELAY_MS", 200)?),
+            first_output_delay: Duration::from_millis(env_u64("MOCK_FIRST_OUTPUT_DELAY_MS", 200)?),
             inter_token_delay: Duration::from_millis(env_u64("MOCK_INTER_TOKEN_DELAY_MS", 25)?),
             tokens: vec![
                 "Speculative",

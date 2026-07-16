@@ -6,9 +6,22 @@
 
 An observable Rust gateway for comparing baseline and speculative LLM deployments through one OpenAI-compatible endpoint.
 
-The MVP routes identical requests to two vLLM servers, streams SSE without buffering, measures real time-to-first-token (TTFT), and exports the evidence needed to decide whether speculation helps a specific workload.
+The MVP routes identical requests to two vLLM servers, streams SSE without buffering, measures time to the first generated-output SSE delta, and exports the evidence needed to decide whether speculation helps a specific workload.
 
-> Status: functional MVP. The proxy and synthetic demo are fully reproducible; no real-model speedup is claimed in this repository.
+> Status: functional MVP with a committed real-vLLM experiment and a separately labeled synthetic integration demo.
+
+## Verified artifacts
+
+- [Synthetic end-to-end demonstration](#five-minute-synthetic-demo)
+- [Real-model benchmark report](results/speculation-autopsy-01/report.md)
+- [Raw benchmark samples](results/speculation-autopsy-01/raw-samples.jsonl)
+- [Hardware and runtime manifest](results/speculation-autopsy-01/manifest.json)
+- [Engine telemetry extract](results/speculation-autopsy-01/engine-telemetry.txt)
+- [Architecture decision record](docs/decisions/0001-engine-owned-speculation.md)
+
+In the pinned `Qwen/Qwen3-0.6B` concurrency-one run, ngram speculation reduced paired median total latency by 88.9 ms (bootstrap 95% interval: -101.7 to -72.4 ms), while the first-output effect was inconclusive at -0.024 ms (-0.184 to +0.165 ms). This is a scoped result from two co-resident services on one RTX 4070, not a universal speedup claim.
+
+![Paired total-latency difference by prompt category](results/speculation-autopsy-01/crossover.svg)
 
 ## Why this boundary is honest
 
@@ -35,12 +48,14 @@ Both upstreams serve the same target model and API. The intended treatment varia
 - Transparent method, query, header, and streaming-body forwarding for `/v1` and `/v1/*`.
 - Explicit per-request routing with `x-speculation-mode: baseline|speculative`.
 - Backpressure-aware SSE passthrough; response bodies are observed but not rewritten.
-- Separate response-header, TTFB, TTFT, and full-request latency histograms.
-- TTFT recognition for Chat Completions, Completions, Responses API text deltas, reasoning, refusals, and tool-call output.
+- Separate response-header, TTFB, first generated-output delta, and full-request latency histograms.
+- Generated-output recognition for Chat Completions, Completions, Responses API text deltas, reasoning, refusals, and tool-call output.
 - OpenMetrics endpoint with bounded route/status/error labels.
+- Explicit clean-versus-upstream-error stream-termination counters after response headers.
 - Liveness plus upstream-aware readiness with degraded-state reporting.
 - OpenAI-shaped proxy errors and 502/504 upstream failure mapping.
-- Alternating-order benchmark client with warm-up, p50/p95, and JSON output.
+- Seeded benchmark client with warm-up, corpus scheduling, failure-preserving JSONL records, and backward-compatible single-prompt output.
+- Standard-library Python orchestration and analysis with paired bootstrap intervals and SVG charts.
 - GPU-free Docker Compose demo and a non-root production image.
 - Integration coverage for routing, header hygiene, failures, readiness, metrics, and delayed SSE streaming.
 
@@ -57,15 +72,16 @@ docker compose down
 Expected output has this shape (values vary slightly by machine):
 
 ```text
-mode             n  headers p50     TTFB p50     TTFT p50     TTFT p95
-baseline        10       0.x ms      4x.x ms     18x.x ms     18x.x ms
-speculative     10       0.x ms      4x.x ms      7x.x ms      7x.x ms
+mode              n    ok  fail    headers p50 first delta p50 first delta p95
+baseline         10    10     0          0.x ms        18x.x ms        18x.x ms
+speculative      10    10     0          0.x ms         7x.x ms         7x.x ms
 
-median TTFT ratio: ~2.5x
-median TTFT change: ~60%
+successful paired rounds: 10
+ratio of marginal first-delta medians: ~2.5x
+marginal median first-delta reduction: ~60%
 ```
 
-Those ratios are created by the fixture's 180 ms and 70 ms first-token delays. They are a measurement-pipeline assertion, not a speculative-decoding result.
+Those ratios are created by the fixture's 180 ms and 70 ms first-output delays. They are a measurement-pipeline assertion, not a speculative-decoding result.
 
 You can also inspect the stream and metrics directly:
 
@@ -118,7 +134,7 @@ The proxy consumes `x-speculation-mode`; it is not forwarded upstream. The respo
 
 ## Benchmark client
 
-The client runs warm-ups, alternates which mode goes first each round, requires a recognized generated SSE token, and reports header latency, TTFB, TTFT, and total latency.
+The Rust client owns request timing and SSE interpretation. It runs warm-ups, uses a seeded corpus and treatment schedule, preserves failures, and records response-header, TTFB, first generated-output delta, total latency, usage, and output-character observations.
 
 ```bash
 BENCH_API_KEY="$VLLM_API_KEY" cargo run --release --bin spec-proxy-bench -- \
@@ -129,7 +145,23 @@ BENCH_API_KEY="$VLLM_API_KEY" cargo run --release --bin spec-proxy-bench -- \
   --max-tokens 128
 ```
 
-Pass `--json` for machine-readable output and `--help` for all options. The built-in client is intentionally a sequential, one-prompt-at-a-time comparison; use the protocol in [docs/benchmarking.md](docs/benchmarking.md) before publishing real performance results.
+For a reproducible corpus run, build the release binary and use the Python wrapper, which validates the full corpus before delegating every measurement to Rust:
+
+```bash
+cargo build --locked --release --bin spec-proxy-bench
+python3 experiments/run_corpus.py \
+  --prompts experiments/prompts.jsonl \
+  --bench target/release/spec-proxy-bench \
+  --url http://127.0.0.1:3000 \
+  --model <target-model> \
+  --requests 3 \
+  --warmup 10 \
+  --seed 42 \
+  --run-id my-run \
+  --output results/my-run/raw-samples.jsonl
+```
+
+Pass `--json` to the Rust client for a machine-readable aggregate or `--jsonl <path>` for raw observations. See [the benchmarking protocol](docs/benchmarking.md) and [experiment tooling](experiments/README.md) before publishing results.
 
 ## Configuration
 
@@ -162,10 +194,11 @@ Key series are:
 - `spec_proxy_upstream_errors_total`
 - `spec_proxy_time_to_headers_seconds`
 - `spec_proxy_time_to_first_byte_seconds`
-- `spec_proxy_time_to_first_token_seconds`
+- `spec_proxy_time_to_first_output_delta_seconds`
 - `spec_proxy_request_duration_seconds`
+- `spec_proxy_stream_terminations_total{mode,reason="complete|upstream_error"}`
 
-TTFT is recorded only for uncompressed `text/event-stream` responses containing a recognized OpenAI-compatible generated-output delta. TTFB and request duration still cover other response types.
+First-output latency is recorded only for uncompressed `text/event-stream` responses containing a recognized OpenAI-compatible generated-output delta. It is not literal tokenizer-token TTFT. TTFB and request duration still cover other response types.
 
 ## Development
 
@@ -176,6 +209,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
 cargo build --locked --release --bins --features demo
+python3 -m unittest discover -s experiments -p 'test_*.py' -v
 ```
 
 CI runs the quality gates on current stable Rust and separately checks all targets on the declared 1.86 MSRV.
@@ -188,7 +222,7 @@ CI runs the quality gates on current stable Rust and separately checks all targe
 - There are no automatic retries or cross-mode failovers. That is deliberate: silently changing experiment arms would corrupt comparisons and retries can duplicate non-idempotent inference work.
 - One baseline and one speculative upstream are supported. There is no load balancer or model-to-cluster routing table yet.
 - The proxy cannot observe speculative acceptance rate or verify output-distribution equivalence through the OpenAI API; use engine telemetry and validation for those claims.
-- The included benchmark measures latency, not output quality, cost, energy, maximum throughput, or statistically significant superiority.
+- The included sequential benchmark does not establish output quality, cost, energy, saturation throughput, queueing behavior, or production capacity. The committed report states its statistical and hardware limits explicitly.
 
 ## License
 
