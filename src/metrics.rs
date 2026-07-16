@@ -30,6 +30,7 @@ struct MetricsInner {
     upstream_errors: Family<ErrorLabels, Counter>,
     time_to_headers: HistogramFamily,
     time_to_first_byte: HistogramFamily,
+    time_to_first_token: HistogramFamily,
     request_duration: HistogramFamily,
 }
 
@@ -41,6 +42,7 @@ impl Metrics {
         let upstream_errors = Family::default();
         let time_to_headers = histogram_family();
         let time_to_first_byte = histogram_family();
+        let time_to_first_token = histogram_family();
         let request_duration = histogram_family();
         let mut registry = Registry::default();
 
@@ -75,6 +77,11 @@ impl Metrics {
             time_to_first_byte.clone(),
         );
         registry.register(
+            "spec_proxy_time_to_first_token_seconds",
+            "Seconds from proxy receipt to the first generated output in an OpenAI SSE event",
+            time_to_first_token.clone(),
+        );
+        registry.register(
             "spec_proxy_request_duration_seconds",
             "Seconds from proxy receipt until the response body completes or disconnects",
             request_duration.clone(),
@@ -89,6 +96,7 @@ impl Metrics {
                 upstream_errors,
                 time_to_headers,
                 time_to_first_byte,
+                time_to_first_token,
                 request_duration,
             }),
         }
@@ -104,6 +112,7 @@ impl Metrics {
             labels,
             started_at: Instant::now(),
             first_byte_observed: false,
+            first_token_observed: false,
         }
     }
 
@@ -126,6 +135,7 @@ pub(crate) struct RequestMetrics {
     labels: ModeLabels,
     started_at: Instant,
     first_byte_observed: bool,
+    first_token_observed: bool,
 }
 
 impl RequestMetrics {
@@ -155,6 +165,19 @@ impl RequestMetrics {
         self.metrics
             .inner
             .time_to_first_byte
+            .get_or_create(&self.labels)
+            .observe(self.started_at.elapsed().as_secs_f64());
+    }
+
+    pub(crate) fn observe_first_token(&mut self) {
+        if self.first_token_observed {
+            return;
+        }
+
+        self.first_token_observed = true;
+        self.metrics
+            .inner
+            .time_to_first_token
             .get_or_create(&self.labels)
             .observe(self.started_at.elapsed().as_secs_f64());
     }
@@ -252,6 +275,7 @@ mod tests {
             let mut request = metrics.begin(RouteMode::Speculative);
             request.observe_upstream_headers(StatusCode::OK);
             request.observe_first_byte();
+            request.observe_first_token();
         }
 
         let output = metrics.render();
@@ -261,6 +285,7 @@ mod tests {
         );
         assert!(output.contains("spec_proxy_in_flight_requests{mode=\"speculative\"} 0"));
         assert!(output.contains("spec_proxy_time_to_first_byte_seconds_count"));
+        assert!(output.contains("spec_proxy_time_to_first_token_seconds_count"));
         assert!(output.contains("spec_proxy_request_duration_seconds_count"));
     }
 }

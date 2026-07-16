@@ -17,7 +17,7 @@ use serde::Serialize;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::{config::Config, metrics::Metrics};
+use crate::{config::Config, metrics::Metrics, sse::TokenObserver};
 
 pub const ROUTE_HEADER: &str = "x-speculation-mode";
 
@@ -279,6 +279,8 @@ async fn proxy_request(
 
     let status = upstream_response.status();
     request_metrics.observe_upstream_headers(status);
+    let mut token_observer =
+        is_event_stream(upstream_response.headers()).then(TokenObserver::default);
     let mut headers = end_to_end_headers(upstream_response.headers(), &[]);
     headers.insert(
         HeaderName::from_static(ROUTE_HEADER),
@@ -288,6 +290,13 @@ async fn proxy_request(
         if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
             request_metrics.observe_first_byte();
         }
+        if chunk.as_ref().is_ok_and(|bytes| {
+            token_observer
+                .as_mut()
+                .is_some_and(|observer| observer.observe(bytes))
+        }) {
+            request_metrics.observe_first_token();
+        }
         chunk
     });
     let response_body = Body::from_stream(response_stream);
@@ -296,6 +305,14 @@ async fn proxy_request(
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 fn requested_mode(headers: &HeaderMap, default: RouteMode) -> Result<RouteMode, ProxyError> {
@@ -637,13 +654,17 @@ mod tests {
             let chunks = stream::unfold(0, |index| async move {
                 match index {
                     0 => Some((
-                        Ok::<_, Infallible>(Bytes::from_static(b"data: first\n\n")),
+                        Ok::<_, Infallible>(Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+                        )),
                         1,
                     )),
                     1 => {
                         sleep(Duration::from_secs(1)).await;
                         Some((
-                            Ok::<_, Infallible>(Bytes::from_static(b"data: second\n\n")),
+                            Ok::<_, Infallible>(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                            )),
                             2,
                         ))
                     }
@@ -667,7 +688,7 @@ mod tests {
 
         let response = timeout(
             Duration::from_millis(500),
-            proxy.oneshot(
+            proxy.clone().oneshot(
                 Request::builder()
                     .uri("/v1/chat/completions")
                     .body(Body::empty())
@@ -685,14 +706,37 @@ mod tests {
             .expect("first SSE event was buffered")
             .unwrap()
             .unwrap();
-        assert_eq!(first, "data: first\n\n");
+        assert_eq!(
+            first,
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n"
+        );
 
         let second = timeout(Duration::from_secs(2), body.next())
             .await
             .expect("second SSE event never arrived")
             .unwrap()
             .unwrap();
-        assert_eq!(second, "data: second\n\n");
+        assert_eq!(
+            second,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+        );
+        drop(body);
+
+        let metrics = proxy
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let metrics = to_bytes(metrics.into_body(), usize::MAX).await.unwrap();
+        let metrics = String::from_utf8(metrics.to_vec()).unwrap();
+        assert!(
+            metrics
+                .contains("spec_proxy_time_to_first_token_seconds_count{mode=\"speculative\"} 1")
+        );
     }
 
     #[tokio::test]
