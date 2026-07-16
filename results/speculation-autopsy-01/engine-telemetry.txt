@@ -1,0 +1,60 @@
+SPECULATION_AUTOPSY_01 engine telemetry extract
+Captured from each vLLM /metrics endpoint. Values below are verbatim metric samples.
+The pre-run speculative snapshot was taken at 2026-07-16T03:14:45-04:00.
+Post-run snapshots were taken at 2026-07-16T03:18:21-04:00 (speculative)
+and 2026-07-16T03:18:47-04:00 (baseline).
+
+Coverage: each post-run engine counter includes 10 paired warmup requests followed by
+108 measured requests for that arm. The engine counters therefore cover 118 requests
+per arm and cannot be separated into warmup-only and measured-only contributions.
+
+[speculative before]
+vllm:spec_decode_num_drafts_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="0"} 0.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="1"} 0.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="2"} 0.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="3"} 0.0
+vllm:prompt_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:generation_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:e2e_request_latency_seconds_count{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:e2e_request_latency_seconds_sum{engine="0",model_name="Qwen/Qwen3-0.6B"} 0.0
+
+[speculative after]
+vllm:spec_decode_num_drafts_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 2257.0
+vllm:spec_decode_num_draft_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 9022.0
+vllm:spec_decode_num_accepted_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 2815.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="0"} 1131.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="1"} 721.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="2"} 539.0
+vllm:spec_decode_num_accepted_tokens_per_pos_total{engine="0",model_name="Qwen/Qwen3-0.6B",position="3"} 424.0
+vllm:prompt_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 4266.0
+vllm:generation_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 17600.0
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen/Qwen3-0.6B"} 118.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="error",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="repetition",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:e2e_request_latency_seconds_count{engine="0",model_name="Qwen/Qwen3-0.6B"} 118.0
+vllm:e2e_request_latency_seconds_sum{engine="0",model_name="Qwen/Qwen3-0.6B"} 76.5762825012207
+
+[baseline after]
+vllm:prompt_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 4266.0
+vllm:generation_tokens_total{engine="0",model_name="Qwen/Qwen3-0.6B"} 17600.0
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="length",model_name="Qwen/Qwen3-0.6B"} 118.0
+vllm:request_success_total{engine="0",finished_reason="abort",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="error",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:request_success_total{engine="0",finished_reason="repetition",model_name="Qwen/Qwen3-0.6B"} 0.0
+vllm:e2e_request_latency_seconds_count{engine="0",model_name="Qwen/Qwen3-0.6B"} 118.0
+vllm:e2e_request_latency_seconds_sum{engine="0",model_name="Qwen/Qwen3-0.6B"} 85.94128656387329
+
+Derived only from the counter values above:
+- accepted draft-token ratio: 2815 / 9022 = 0.312015074263 (31.2015074263%)
+- baseline engine mean end-to-end latency: 85.94128656387329 / 118 = 0.728315987829 seconds
+- speculative engine mean end-to-end latency: 76.5762825012207 / 118 = 0.648951546621 seconds
+
+The complete scrape snapshots were retained during analysis in temporary local files;
+this committed extract contains the raw series needed to audit the published claims.

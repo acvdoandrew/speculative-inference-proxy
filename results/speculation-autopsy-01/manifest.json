@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "run_id": "speculation-autopsy-01",
+  "evidence_kind": "real_vllm",
+  "experiment_date": "2026-07-16",
+  "timezone": "America/New_York",
+  "experiment_window": {
+    "pre_run_telemetry": "2026-07-16T03:14:45-04:00",
+    "raw_samples_published": "2026-07-16T03:18:09-04:00",
+    "post_run_telemetry_complete": "2026-07-16T03:18:47-04:00"
+  },
+  "measurement_source_commit": "f650296e540eb88dd1589c67f9bbbd0e12e5463b",
+  "raw_samples_sha256": "5aa6b743e8f07f957b0eb64569e12ac2cc98d59fea73ca8986a53b7c1851c94e",
+  "prompt_corpus_sha256": "15c4c1b0334c8f33c264980fb346daa1ad24079cca050e4795b1ff87ff2c901f",
+  "target_model": "Qwen/Qwen3-0.6B",
+  "target_model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "tokenizer_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "chat_template": "default template from the pinned tokenizer revision",
+  "draft_model": null,
+  "draft_model_revision": null,
+  "proposal_method": "ngram prompt lookup",
+  "vllm_version": "0.25.0",
+  "vllm_commit": "dd10e03f95f94edbea1975c67ace3a35ec9a8a40",
+  "container_image": "vllm/vllm-openai@sha256:fc56161ee42a011aeee78b65d0a81b6683c7d04402fd40503d14d4d6c98f07cb",
+  "container_image_config": "sha256:d5219758abb32a8fa60cf18fc6f8a5b2984aea0ad4004f71ae9ca835bc15c8fd",
+  "pytorch_version": "2.11.0+cu130",
+  "gpu": "NVIDIA GeForce RTX 4070",
+  "gpu_uuid": "GPU-d718fe3d-4e18-9dcf-2e39-1149475ee433",
+  "gpu_count": 1,
+  "gpu_memory_mib": 12282,
+  "gpu_memory_snapshot": {
+    "baseline_engine_mib": 4424,
+    "speculative_engine_mib": 4504,
+    "device_total_used_mib": 10140,
+    "device_free_mib": 1741
+  },
+  "driver": "610.43.03",
+  "cuda": {
+    "host_umd": "13.3",
+    "container_image": "13.0.2",
+    "pytorch_runtime": "13.0"
+  },
+  "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+  "physical_cpu_cores": 8,
+  "logical_cpus": 16,
+  "system_memory_bytes": 32693587968,
+  "swap_bytes": 4294963200,
+  "os": "Arch Linux",
+  "kernel": "7.1.3-arch1-2",
+  "dtype": "float16",
+  "quantization": null,
+  "tensor_parallel_size": 1,
+  "pipeline_parallel_size": 1,
+  "max_model_len": 2048,
+  "model_runner": "V1",
+  "model_runner_environment": {
+    "VLLM_USE_V2_MODEL_RUNNER": "0"
+  },
+  "enforce_eager": true,
+  "async_scheduling": false,
+  "generation_config": "vllm",
+  "gpu_memory_utilization_per_service": 0.35,
+  "engine_seed": 42,
+  "sampling": {
+    "temperature": 0,
+    "seed": 42,
+    "stream": true,
+    "include_usage": true,
+    "fallback_max_tokens": 128,
+    "per_prompt_max_tokens": [32, 48, 64, 128, 160, 192, 224, 256]
+  },
+  "speculative_config": {
+    "method": "ngram",
+    "num_speculative_tokens": 4,
+    "prompt_lookup_min": 2,
+    "prompt_lookup_max": 5
+  },
+  "warmup_requests": {
+    "per_mode": 10,
+    "paired_rounds": 10,
+    "total_requests": 20
+  },
+  "prompt_count": 36,
+  "measured_requests_per_prompt": 3,
+  "measured_requests_per_mode": 108,
+  "measured_raw_records": 216,
+  "schedule_version": 1,
+  "request_concurrency": 1,
+  "seed": 42,
+  "hardware_assignment": "Baseline and speculative vLLM servers were co-resident on the same single RTX 4070. Each adjacent pair used a seeded treatment order; the run did not isolate the services from shared-GPU contention.",
+  "container_ids": {
+    "baseline": "d97ec6fc21b1f581045be9e498c73a1d61e5fa80288e6f6bf6d513fab8cfa78f",
+    "speculative": "2eac99c0abb30545aadedba032e1ede5bd56985cb21669fb4ebc111449d611dc"
+  },
+  "engine_telemetry": {
+    "source": "engine-telemetry.txt",
+    "coverage": "10 warmup plus 108 measured requests per arm; post-run counters cover 118 requests per arm and are not measured-only",
+    "baseline": {
+      "requests": 118,
+      "prompt_tokens": 4266,
+      "generation_tokens": 17600,
+      "finished_reason_length": 118,
+      "e2e_latency_seconds_sum": 85.94128656387329,
+      "e2e_latency_seconds_mean": 0.728315987829
+    },
+    "speculative": {
+      "requests": 118,
+      "prompt_tokens": 4266,
+      "generation_tokens": 17600,
+      "finished_reason_length": 118,
+      "e2e_latency_seconds_sum": 76.5762825012207,
+      "e2e_latency_seconds_mean": 0.648951546621,
+      "drafts": 2257,
+      "draft_tokens": 9022,
+      "accepted_tokens": 2815,
+      "accepted_tokens_per_position": [1131, 721, 539, 424],
+      "accepted_draft_token_ratio": 0.312015074263
+    }
+  },
+  "commands": {
+    "baseline server": "docker run -d --name spec-autopsy-baseline --runtime nvidia --gpus all --ipc=host -p 127.0.0.1:8000:8000 -v /home/senku/.cache/huggingface:/root/.cache/huggingface -e VLLM_USE_V2_MODEL_RUNNER=0 vllm/vllm-openai@sha256:fc56161ee42a011aeee78b65d0a81b6683c7d04402fd40503d14d4d6c98f07cb Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --tokenizer-revision c1899de289a04d12100db370d81485cdf75e47ca --served-model-name Qwen/Qwen3-0.6B --dtype float16 --max-model-len 2048 --gpu-memory-utilization 0.35 --enforce-eager --no-async-scheduling --generation-config vllm --seed 42",
+    "speculative server": "docker run -d --name spec-autopsy-speculative --runtime nvidia --gpus all --ipc=host -p 127.0.0.1:8001:8000 -v /home/senku/.cache/huggingface:/root/.cache/huggingface -e VLLM_USE_V2_MODEL_RUNNER=0 vllm/vllm-openai@sha256:fc56161ee42a011aeee78b65d0a81b6683c7d04402fd40503d14d4d6c98f07cb Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --tokenizer-revision c1899de289a04d12100db370d81485cdf75e47ca --served-model-name Qwen/Qwen3-0.6B --dtype float16 --max-model-len 2048 --gpu-memory-utilization 0.35 --enforce-eager --no-async-scheduling --generation-config vllm --seed 42 --speculative-config '{\"method\":\"ngram\",\"num_speculative_tokens\":4,\"prompt_lookup_min\":2,\"prompt_lookup_max\":5}'",
+    "proxy": "env SPEC_PROXY_BIND_ADDR=127.0.0.1:3001 SPEC_PROXY_BASELINE_URL=http://127.0.0.1:8000 SPEC_PROXY_SPECULATIVE_URL=http://127.0.0.1:8001 SPEC_PROXY_DEFAULT_MODE=speculative RUST_LOG=speculative_inference_proxy=info target/release/speculative-inference-proxy",
+    "benchmark": "python3 experiments/run_corpus.py --prompts experiments/prompts.jsonl --bench target/release/spec-proxy-bench --url http://127.0.0.1:3001 --model Qwen/Qwen3-0.6B --requests 3 --warmup 10 --max-tokens 128 --seed 42 --run-id speculation-autopsy-01 --output results/speculation-autopsy-01/raw-samples.jsonl",
+    "analysis": "python3 experiments/analyze.py --input results/speculation-autopsy-01/raw-samples.jsonl --manifest results/speculation-autopsy-01/manifest.json --output-dir results/speculation-autopsy-01 --bootstrap-iterations 10000 --seed 42"
+  },
+  "limitations": [
+    "Both arms were co-resident on one GPU, so shared-resource interference can affect paired latency.",
+    "No second-GPU or hardware-role crossover was available.",
+    "The corpus used three measured repeats per prompt at concurrency one; it does not establish saturation throughput, queueing behavior, or p99 latency.",
+    "All 118 engine-observed requests per arm ended at the configured maximum length, so stop-sequence behavior was not exercised.",
+    "The speculative arm used ngram prompt lookup on one small model and one speculative-token setting; results do not generalize to draft-model speculation.",
+    "Engine counters combine 10 warmup and 108 measured requests per arm and therefore cannot attribute acceptance to measured requests alone.",
+    "Completion-token and output-character counts are length proxies, not an output-distribution equivalence test.",
+    "No power, energy, or continuous GPU-utilization trace was captured, and unrelated desktop processes also occupied the GPU."
+  ]
+}
