@@ -1,4 +1,4 @@
-use std::{collections::HashSet, str::FromStr, sync::Arc};
+use std::{collections::HashSet, str::FromStr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -6,17 +6,18 @@ use axum::{
     extract::State,
     http::{
         HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri,
-        header::{CONNECTION, HOST},
+        header::{CONNECTION, CONTENT_TYPE, HOST},
     },
     response::{IntoResponse, Response as AxumResponse},
     routing::{any, get},
 };
+use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::config::Config;
+use crate::{config::Config, metrics::Metrics};
 
 pub const ROUTE_HEADER: &str = "x-speculation-mode";
 
@@ -42,6 +43,8 @@ struct InnerState {
     baseline_url: Option<Url>,
     speculative_url: Url,
     default_mode: RouteMode,
+    health_timeout: Duration,
+    metrics: Metrics,
 }
 
 impl AppState {
@@ -51,11 +54,12 @@ impl AppState {
             .timeout(config.request_timeout)
             .build()?;
 
-        Ok(Self::new(
+        Ok(Self::new_with_health_timeout(
             client,
             config.baseline_url.clone(),
             config.speculative_url.clone(),
             config.default_mode,
+            config.health_timeout,
         ))
     }
 
@@ -65,12 +69,30 @@ impl AppState {
         speculative_url: Url,
         default_mode: RouteMode,
     ) -> Self {
+        Self::new_with_health_timeout(
+            client,
+            baseline_url,
+            speculative_url,
+            default_mode,
+            Duration::from_secs(1),
+        )
+    }
+
+    fn new_with_health_timeout(
+        client: Client,
+        baseline_url: Option<Url>,
+        speculative_url: Url,
+        default_mode: RouteMode,
+        health_timeout: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(InnerState {
                 client,
                 baseline_url,
                 speculative_url,
                 default_mode,
+                health_timeout,
+                metrics: Metrics::new(),
             }),
         }
     }
@@ -122,6 +144,8 @@ pub struct RouteModeParseError;
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/health/live", get(liveness))
+        .route("/health/ready", get(readiness))
+        .route("/metrics", get(metrics))
         .route("/v1", any(proxy_request))
         .route("/v1/{*path}", any(proxy_request))
         .with_state(state)
@@ -131,19 +155,111 @@ async fn liveness() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
 
+async fn readiness(State(state): State<AppState>) -> (StatusCode, Json<ReadinessResponse>) {
+    let speculative_check = probe_upstream(
+        &state.inner.client,
+        &state.inner.speculative_url,
+        state.inner.health_timeout,
+    );
+    let baseline_check = async {
+        match &state.inner.baseline_url {
+            Some(url) => {
+                Some(probe_upstream(&state.inner.client, url, state.inner.health_timeout).await)
+            }
+            None => None,
+        }
+    };
+    let (speculative_ready, baseline_ready) = tokio::join!(speculative_check, baseline_check);
+
+    let default_ready = match state.inner.default_mode {
+        RouteMode::Baseline => baseline_ready.unwrap_or(false),
+        RouteMode::Speculative => speculative_ready,
+    };
+    let all_configured_ready = speculative_ready && baseline_ready.unwrap_or(true);
+    let status = if !default_ready {
+        "unavailable"
+    } else if all_configured_ready {
+        "ok"
+    } else {
+        "degraded"
+    };
+    let status_code = if default_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status_code,
+        Json(ReadinessResponse {
+            status,
+            default_mode: state.inner.default_mode.as_str(),
+            upstreams: UpstreamHealth {
+                speculative: readiness_label(speculative_ready),
+                baseline: baseline_ready.map(readiness_label),
+            },
+        }),
+    )
+}
+
+async fn probe_upstream(client: &Client, base_url: &Url, timeout: Duration) -> bool {
+    let Ok(url) = base_url.join("health") else {
+        return false;
+    };
+
+    client
+        .get(url)
+        .timeout(timeout)
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
+const fn readiness_label(ready: bool) -> &'static str {
+    if ready { "up" } else { "down" }
+}
+
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            CONTENT_TYPE,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+        )],
+        state.inner.metrics.render(),
+    )
+}
+
 async fn proxy_request(
     State(state): State<AppState>,
     request: Request<Body>,
 ) -> Result<Response<Body>, ProxyError> {
     let mode = requested_mode(request.headers(), state.inner.default_mode)?;
-    let upstream = state.upstream(mode)?;
-    let target_url = upstream_url(upstream, request.uri())?;
+    let mut request_metrics = state.inner.metrics.begin(mode);
+    let upstream = match state.upstream(mode) {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            request_metrics.observe_response(error.status_code());
+            return Err(error);
+        }
+    };
+    let target_url = match upstream_url(upstream, request.uri()) {
+        Ok(url) => url,
+        Err(error) => {
+            request_metrics.observe_response(error.status_code());
+            return Err(error);
+        }
+    };
     let (parts, body) = request.into_parts();
 
-    debug!(%mode, method = %parts.method, %target_url, "forwarding request");
+    debug!(
+        %mode,
+        method = %parts.method,
+        path = %parts.uri.path(),
+        "forwarding request"
+    );
 
     let request_headers = end_to_end_headers(&parts.headers, &[ROUTE_HEADER]);
-    let upstream_response = state
+    let upstream_response = match state
         .inner
         .client
         .request(parts.method, target_url)
@@ -151,15 +267,30 @@ async fn proxy_request(
         .body(reqwest::Body::wrap_stream(body.into_data_stream()))
         .send()
         .await
-        .map_err(ProxyError::Upstream)?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            request_metrics.observe_upstream_error(&error);
+            let error = ProxyError::Upstream(error);
+            request_metrics.observe_response(error.status_code());
+            return Err(error);
+        }
+    };
 
     let status = upstream_response.status();
+    request_metrics.observe_upstream_headers(status);
     let mut headers = end_to_end_headers(upstream_response.headers(), &[]);
     headers.insert(
         HeaderName::from_static(ROUTE_HEADER),
         HeaderValue::from_static(mode.as_str()),
     );
-    let response_body = Body::from_stream(upstream_response.bytes_stream());
+    let response_stream = upstream_response.bytes_stream().map(move |chunk| {
+        if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            request_metrics.observe_first_byte();
+        }
+        chunk
+    });
+    let response_body = Body::from_stream(response_stream);
 
     let mut response = Response::new(response_body);
     *response.status_mut() = status;
@@ -269,9 +400,34 @@ impl IntoResponse for ProxyError {
     }
 }
 
+impl ProxyError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::InvalidMode(_) => StatusCode::BAD_REQUEST,
+            Self::BaselineUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InvalidTarget(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Upstream(error) if error.is_timeout() => StatusCode::GATEWAY_TIMEOUT,
+            Self::Upstream(_) => StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReadinessResponse {
+    status: &'static str,
+    default_mode: &'static str,
+    upstreams: UpstreamHealth,
+}
+
+#[derive(Serialize)]
+struct UpstreamHealth {
+    speculative: &'static str,
+    baseline: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -348,6 +504,13 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         Url::parse(&format!("http://{address}{base_path}")).unwrap()
+    }
+
+    async fn closed_upstream_url() -> Url {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        Url::parse(&format!("http://{address}/")).unwrap()
     }
 
     async fn test_app(default_mode: RouteMode, with_baseline: bool) -> Router {
@@ -530,5 +693,106 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(second, "data: second\n\n");
+    }
+
+    #[tokio::test]
+    async fn readiness_is_degraded_when_optional_baseline_is_down() {
+        let speculative_url = spawn_upstream("speculative").await;
+        let baseline_url = closed_upstream_url().await;
+        let proxy = app(AppState::new(
+            Client::new(),
+            Some(baseline_url),
+            speculative_url,
+            RouteMode::Speculative,
+        ));
+
+        let response = proxy
+            .oneshot(
+                Request::builder()
+                    .uri("/health/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["status"], "degraded");
+        assert_eq!(value["default_mode"], "speculative");
+        assert_eq!(value["upstreams"]["speculative"], "up");
+        assert_eq!(value["upstreams"]["baseline"], "down");
+    }
+
+    #[tokio::test]
+    async fn readiness_fails_when_default_upstream_is_down() {
+        let state = AppState::new_with_health_timeout(
+            Client::new(),
+            None,
+            closed_upstream_url().await,
+            RouteMode::Speculative,
+            Duration::from_millis(100),
+        );
+
+        let response = app(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/health/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["status"], "unavailable");
+        assert_eq!(value["upstreams"]["speculative"], "down");
+        assert_eq!(value["upstreams"]["baseline"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn metrics_report_completed_requests_by_mode() {
+        let proxy = test_app(RouteMode::Speculative, true).await;
+        let response = proxy
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header(ROUTE_HEADER, "baseline")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        let response = proxy
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response.headers()[CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("application/openmetrics-text")
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let output = String::from_utf8(body.to_vec()).unwrap();
+        assert!(output.contains("spec_proxy_requests_total{mode=\"baseline\"} 1"));
+        assert!(output.contains("spec_proxy_responses_total{mode=\"baseline\",status=\"200\"} 1"));
+        assert!(
+            output.contains("spec_proxy_time_to_first_byte_seconds_count{mode=\"baseline\"} 1")
+        );
+        assert!(output.contains("spec_proxy_in_flight_requests{mode=\"baseline\"} 0"));
     }
 }

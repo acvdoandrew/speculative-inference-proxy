@@ -11,6 +11,7 @@ const SPECULATIVE_URL: &str = "SPEC_PROXY_SPECULATIVE_URL";
 const DEFAULT_MODE: &str = "SPEC_PROXY_DEFAULT_MODE";
 const CONNECT_TIMEOUT_MS: &str = "SPEC_PROXY_CONNECT_TIMEOUT_MS";
 const REQUEST_TIMEOUT_SECS: &str = "SPEC_PROXY_REQUEST_TIMEOUT_SECS";
+const HEALTH_TIMEOUT_MS: &str = "SPEC_PROXY_HEALTH_TIMEOUT_MS";
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -20,6 +21,7 @@ pub struct Config {
     pub default_mode: RouteMode,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
+    pub health_timeout: Duration,
 }
 
 impl Config {
@@ -43,6 +45,7 @@ impl Config {
         let connect_timeout_ms = parse_positive_or_default(&values, CONNECT_TIMEOUT_MS, 2_000_u64)?;
         let request_timeout_secs =
             parse_positive_or_default(&values, REQUEST_TIMEOUT_SECS, 300_u64)?;
+        let health_timeout_ms = parse_positive_or_default(&values, HEALTH_TIMEOUT_MS, 1_000_u64)?;
 
         Ok(Self {
             bind_addr,
@@ -51,6 +54,7 @@ impl Config {
             default_mode,
             connect_timeout: Duration::from_millis(connect_timeout_ms),
             request_timeout: Duration::from_secs(request_timeout_secs),
+            health_timeout: Duration::from_millis(health_timeout_ms),
         })
     }
 }
@@ -167,6 +171,7 @@ mod tests {
         assert_eq!(config.default_mode, RouteMode::Speculative);
         assert_eq!(config.connect_timeout, Duration::from_secs(2));
         assert_eq!(config.request_timeout, Duration::from_secs(300));
+        assert_eq!(config.health_timeout, Duration::from_secs(1));
     }
 
     #[test]
