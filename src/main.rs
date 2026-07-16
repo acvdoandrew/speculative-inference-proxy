@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use speculative_inference_proxy::{AppState, app, config::Config};
+use speculative_inference_proxy::{AppState, app, config::Config, shutdown::shutdown_signal};
 use tokio::net::TcpListener;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -28,10 +28,4 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
-}
-
-async fn shutdown_signal() {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::error!(%error, "failed to install shutdown signal handler");
-    }
 }

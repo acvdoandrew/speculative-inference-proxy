@@ -9,6 +9,7 @@ use axum::{
 };
 use futures_util::stream;
 use serde_json::json;
+use speculative_inference_proxy::shutdown::shutdown_signal;
 use tokio::{net::TcpListener, time::sleep};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -142,10 +143,4 @@ fn env_u64(key: &str, default: u64) -> Result<u64, Box<dyn Error>> {
     Ok(env::var(key)
         .unwrap_or_else(|_| default.to_string())
         .parse()?)
-}
-
-async fn shutdown_signal() {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::error!(%error, "failed to install shutdown signal handler");
-    }
 }
