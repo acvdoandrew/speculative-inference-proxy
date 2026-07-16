@@ -1,0 +1,36 @@
+name: speculative-inference-proxy-demo
+
+services:
+  baseline:
+    image: speculative-inference-proxy:demo
+    build: .
+    entrypoint: ["/usr/local/bin/mock-upstream"]
+    environment:
+      MOCK_BIND_ADDR: 0.0.0.0:8000
+      MOCK_LABEL: baseline
+      MOCK_FIRST_TOKEN_DELAY_MS: "180"
+      MOCK_INTER_TOKEN_DELAY_MS: "30"
+
+  speculative:
+    image: speculative-inference-proxy:demo
+    build: .
+    entrypoint: ["/usr/local/bin/mock-upstream"]
+    environment:
+      MOCK_BIND_ADDR: 0.0.0.0:8000
+      MOCK_LABEL: speculative
+      MOCK_FIRST_TOKEN_DELAY_MS: "70"
+      MOCK_INTER_TOKEN_DELAY_MS: "15"
+
+  proxy:
+    image: speculative-inference-proxy:demo
+    build: .
+    depends_on:
+      - baseline
+      - speculative
+    environment:
+      SPEC_PROXY_BIND_ADDR: 0.0.0.0:3000
+      SPEC_PROXY_BASELINE_URL: http://baseline:8000
+      SPEC_PROXY_SPECULATIVE_URL: http://speculative:8000
+      SPEC_PROXY_DEFAULT_MODE: speculative
+    ports:
+      - "3000:3000"

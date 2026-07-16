@@ -3,13 +3,13 @@ use serde_json::Value;
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
-pub(crate) struct TokenObserver {
+pub struct TokenObserver {
     pending: Vec<u8>,
     observed: bool,
 }
 
 impl TokenObserver {
-    pub(crate) fn observe(&mut self, chunk: &[u8]) -> bool {
+    pub fn observe(&mut self, chunk: &[u8]) -> bool {
         if self.observed {
             return false;
         }
